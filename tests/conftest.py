@@ -14,6 +14,17 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXCERPTS_ROOT = Path(__file__).resolve().parent / "fixtures" / "kit_excerpts"
 
+# Read once, when Qt is first used, so it has to be set before any test module imports
+# PySide6 — which is why it lives in the conftest rather than in the Qt tests themselves.
+#
+# Opening a real video makes Qt raise the FFmpeg log level and dump the stream's whole
+# metadata block, and the off-screen platform adds a font and an RHI warning of its own. All
+# of it goes to file descriptor 2 underneath pytest's capture, so `pytest -q` would print a
+# screenful of "errors" at anyone following the README. `qt.*=false;default=false` is the
+# narrowest rule that covers all three; it is a default, so `QT_LOGGING_RULES=` in the
+# environment still hands the noise back for debugging.
+os.environ.setdefault("QT_LOGGING_RULES", "qt.*=false;default=false")
+
 BASE_META: dict[str, Any] = {
     "package_type": "attempt",
     "attempt_id": "a-test-0001",
