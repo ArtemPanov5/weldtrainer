@@ -6,6 +6,7 @@ requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",
     "pydantic>=2.7",
+    "PySide6>=6.6",
 ]
 
 [project.optional-dependencies]
@@ -20,3 +21,7 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# An all-NaN slice, a division by a zero dwell time or an empty median are the ways this
+# code can silently produce a NaN it did not mean to; every one of them announces itself as
+# a RuntimeWarning, so the suite treats them as failures rather than as noise.
+filterwarnings = ["error::RuntimeWarning"]

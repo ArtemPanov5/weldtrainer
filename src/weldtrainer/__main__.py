@@ -66,6 +66,21 @@ def _build_parser() -> argparse.ArgumentParser:
             f"(default: {DEFAULT_MAX_INTERPOLATED_SAMPLES})"
         ),
     )
+
+    play = subparsers.add_parser(
+        "play",
+        help="open the playback window on a recording package",
+    )
+    play.add_argument("package", type=Path, help="package directory (attempt or ghost)")
+    play.add_argument(
+        "--exercise",
+        type=Path,
+        default=None,
+        help=(
+            "exercise.json; without it the player still plays the video, but the seam "
+            "values (s, d, speed) have no seam to be measured against"
+        ),
+    )
     return parser
 
 
@@ -120,6 +135,63 @@ def _inspect(args: argparse.Namespace) -> int:
     return EXIT_ISSUES_FOUND if package.report.has_errors else EXIT_OK
 
 
+def _play(args: argparse.Namespace) -> int:
+    """Run the ``play`` subcommand.
+
+    The Qt import happens here rather than at module level so that ``inspect`` keeps working
+    on a machine without PySide6.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        The process exit code.
+    """
+    try:
+        package = load_package(args.package)
+    except PackageLoadError as error:
+        print(f"Cannot load package: {error}", file=sys.stderr)
+        return EXIT_LOAD_FAILED
+
+    video = package.path / package.meta.video_file
+    if not video.is_file():
+        print(
+            f"The package has no video to play: {video} is missing. "
+            f"meta.json names it as video_file; run 'inspect' for the full report.",
+            file=sys.stderr,
+        )
+        return EXIT_LOAD_FAILED
+
+    exercise = None
+    if args.exercise is not None:
+        try:
+            exercise = load_exercise(args.exercise)
+        except ExerciseLoadError as error:
+            print(f"Cannot load exercise: {error}", file=sys.stderr)
+            return EXIT_LOAD_FAILED
+
+    try:
+        from weldtrainer.ui.player import run_player
+    except ImportError as error:
+        print(
+            f"The player needs PySide6, which is not importable: {error}. "
+            f"Install the project's dependencies (pip install -e .) and try again.",
+            file=sys.stderr,
+        )
+        return EXIT_LOAD_FAILED
+
+    issues = len(package.report.issues)
+    print(
+        f"Playing {package.meta.attempt_id} ({package.meta.package_type}, "
+        f"{package.meta.student_name}): {len(package.stream)} samples, "
+        f"{issues} issue(s) found by the loader"
+        + ("" if exercise is None else f", exercise {exercise.exercise_id}")
+    )
+    if exercise is None:
+        print("No --exercise given: s, d and speed stay blank in the readout.")
+    return run_player(package, exercise)
+
+
 def _span(bounds: tuple[float, float]) -> str:
     """Format a tolerance range for the summary line.
 
@@ -140,11 +212,14 @@ def main(argv: list[str] | None = None) -> int:
         argv: Arguments to parse; defaults to ``sys.argv[1:]``.
 
     Returns:
-        ``0`` when the package loaded without errors, ``1`` when the report contains errors,
-        ``2`` when the package or the exercise could not be loaded at all.
+        For ``inspect``: ``0`` when the package loaded without errors, ``1`` when the report
+        contains errors, ``2`` when the package or the exercise could not be loaded at all.
+        For ``play``: the exit code of the Qt application, or ``2`` when the package, the
+        exercise, the video file or PySide6 itself is missing.
     """
     args = _build_parser().parse_args(argv)
-    return _inspect(args)
+    handlers = {"inspect": _inspect, "play": _play}
+    return handlers[args.command](args)
 
 
 if __name__ == "__main__":
