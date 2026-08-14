@@ -27,3 +27,6 @@ venv/
 .ruff_cache/
 build/
 dist/
+
+# Local work artifacts (prompts for codex, session post-logs)
+docs/session-log/
