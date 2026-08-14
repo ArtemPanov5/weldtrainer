@@ -81,6 +81,15 @@ def _build_parser() -> argparse.ArgumentParser:
             "values (s, d, speed) have no seam to be measured against"
         ),
     )
+    play.add_argument(
+        "--ghost",
+        type=Path,
+        default=None,
+        help=(
+            "reference package (package_type=ghost); its trajectory is re-projected "
+            "through table millimetres and drawn over the attempt's own frame"
+        ),
+    )
     return parser
 
 
@@ -170,6 +179,14 @@ def _play(args: argparse.Namespace) -> int:
             print(f"Cannot load exercise: {error}", file=sys.stderr)
             return EXIT_LOAD_FAILED
 
+    ghost = None
+    if args.ghost is not None:
+        try:
+            ghost = load_package(args.ghost)
+        except PackageLoadError as error:
+            print(f"Cannot load ghost package: {error}", file=sys.stderr)
+            return EXIT_LOAD_FAILED
+
     try:
         from weldtrainer.ui.player import run_player
     except ImportError as error:
@@ -188,8 +205,24 @@ def _play(args: argparse.Namespace) -> int:
         + ("" if exercise is None else f", exercise {exercise.exercise_id}")
     )
     if exercise is None:
-        print("No --exercise given: s, d and speed stay blank in the readout.")
-    return run_player(package, exercise)
+        print("No --exercise given: the seam, the corridor and s/d/speed stay out of the window.")
+    if ghost is not None:
+        print(
+            f"Ghost {ghost.meta.attempt_id} ({ghost.meta.student_name}): "
+            f"{len(ghost.stream)} samples, {len(ghost.report.issues)} issue(s) found by "
+            f"the loader"
+        )
+        # Not an error: the geometry still converts, and the operator may have meant it. But
+        # a reference recorded for another exercise says nothing about this pass, so it is
+        # said once here and again in the window's status bar.
+        if ghost.meta.exercise_id != package.meta.exercise_id:
+            print(
+                f"Warning: the ghost was recorded for exercise {ghost.meta.exercise_id!r} "
+                f"and this pass for {package.meta.exercise_id!r}; comparing them is "
+                f"meaningless.",
+                file=sys.stderr,
+            )
+    return run_player(package, exercise, ghost=ghost)
 
 
 def _span(bounds: tuple[float, float]) -> str:
@@ -215,7 +248,7 @@ def main(argv: list[str] | None = None) -> int:
         For ``inspect``: ``0`` when the package loaded without errors, ``1`` when the report
         contains errors, ``2`` when the package or the exercise could not be loaded at all.
         For ``play``: the exit code of the Qt application, or ``2`` when the package, the
-        exercise, the video file or PySide6 itself is missing.
+        exercise, the ghost package, the video file or PySide6 itself is missing.
     """
     args = _build_parser().parse_args(argv)
     handlers = {"inspect": _inspect, "play": _play}

@@ -1,34 +1,38 @@
-"""Playback window: video, transport controls and a live metric readout (assignment §3.1b).
+"""Playback window: video, transport controls, the overlay and a live metric readout (§3.1b).
 
-This is the first half of §3.1b — the frame has to play, pause and seek, and the numbers under
-it have to belong to the frame on screen. The overlay itself (seam, corridor, trail, ghost) is
-the next task and is deliberately absent here; what this module already puts in place is what
-the overlay will be drawn with.
+The window owns the transport (play, pause, seek), the numbers under the frame and the strip
+of violations above the slider; *what* the markup looks like lives next door in
+:mod:`weldtrainer.ui.overlay`, which knows how to draw a scene but nothing about media players.
 
-Two decisions are made with that in mind.
+Three decisions shape this module.
 
 **Frames are decoded through a** :class:`~PySide6.QtMultimedia.QVideoSink` **and painted by
 hand**, not handed to a ``QVideoWidget``. A ``QVideoWidget`` scales the frame itself and
 letterboxes it, leaving the surrounding code to guess where the picture actually landed inside
 the widget; the acceptance criteria require the overlay to stay correct across a resize, so the
 frame-to-widget transform has to be a value this code owns. :meth:`VideoCanvas.frame_to_widget`
-is that value, it is used to paint the frame, and the overlay will use the same one.
+is that value, the frame is painted with it, and the overlay is placed with the same one — so
+the two cannot come apart at any window size.
 
 **The current sample is recomputed from the player's position on every frame**, never
 accumulated. The transform from a position to a sample index lives in
 :mod:`weldtrainer.domain.sync`, is pure, and is tested without a display. Because nothing is
-counted forwards, a seek in either direction cannot desynchronise the readout: there is no
-counter to repair.
+counted forwards, a seek in either direction cannot desynchronise either the readout or the
+overlay: there is no counter to repair.
+
+**Everything that costs millimetres-to-pixels is computed once**, when the package is opened,
+and kept in :class:`PassAnalysis`. Per frame there is one ``QTransform`` and a slice.
 """
 
 from __future__ import annotations
 
+import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QPoint, Qt, QUrl
+from PySide6.QtCore import QPoint, QRectF, Qt, QUrl
 from PySide6.QtGui import (
     QFontDatabase,
     QImage,
@@ -42,7 +46,6 @@ from PySide6.QtMultimedia import QMediaPlayer, QVideoFrame, QVideoSink
 from PySide6.QtWidgets import (
     QApplication,
     QGridLayout,
-    QHBoxLayout,
     QLabel,
     QMainWindow,
     QPushButton,
@@ -54,7 +57,18 @@ from PySide6.QtWidgets import (
 from weldtrainer.domain.geometry import Calibration, Projection, Seam, project_to_seam
 from weldtrainer.domain.grid import GriddedPass, SeamGrid, grid_pass
 from weldtrainer.domain.models import Exercise, LoadedPackage
-from weldtrainer.domain.sync import sample_index_at
+from weldtrainer.domain.scoring import parameter_bounds, per_sample_violations
+from weldtrainer.domain.sync import sample_index_at, sample_range
+from weldtrainer.ui.overlay import (
+    TRAIL_DURATION_MS,
+    OverlayPainter,
+    OverlayScene,
+    TimelineBar,
+    ghost_in_frame_px,
+    seam_in_frame_px,
+    tolerance_mark,
+    track_in_frame_px,
+)
 
 _MS_PER_S: float = 1000.0
 _MISSING: str = "—"
@@ -74,28 +88,53 @@ _READOUT_FIELDS: tuple[tuple[str, str], ...] = (
 )
 _READOUT_COLUMNS: int = 3
 
+_SCORED_READOUT_FIELDS: dict[str, str] = {
+    "d": "trajectory",
+    "angle": "angle",
+    "dist": "distance",
+    "speed": "speed",
+}
+"""Which readout fields carry a tolerance, and which parameter states it.
+
+The bounds themselves are never written down here — they are fetched through
+:func:`~weldtrainer.domain.scoring.parameter_bounds` on every refresh, so the colour under the
+frame and the score in the report are decided by one piece of code reading one file.
+"""
+
 
 @dataclass(frozen=True, slots=True)
 class PassAnalysis:
-    """Everything about a pass that needs the exercise: the seam and the pass on it.
+    """Everything about a pass that needs the exercise: the seam, the pass on it, its verdicts.
 
-    Built once when the window opens, because projecting a stream of ~7700 samples onto the
-    seam is not something to do per frame. The calibration is kept even though nothing here
-    draws yet: converting the seam from millimetres to pixels is what the overlay will need.
+    Built once when the window opens. Projecting ~7700 samples onto the seam, gridding them
+    and converting the seam into pixels are all things that do not depend on the size of the
+    window, so none of them belongs in a paint event: what is left per frame is one
+    ``QTransform`` and an index.
 
     Attributes:
+        exercise: The parsed ``exercise.json``; kept so that tolerances can be read from it at
+            the moment they are needed rather than copied out of it.
         calibration: The package's pixel/millimetre mapping.
         seam: The exercise seam.
         grid: The 1 mm grid over that seam.
         projection: Every sample of the pass projected onto the seam.
         gridded: The pass reduced onto the grid; the source of the per-cell speed.
+        seam_px: ``(M, 2)`` seam vertices in this package's frame pixels.
+        corridor_halfwidth_px: The tolerance half-width in this package's frame pixels.
+        violations: Per parameter, a boolean array over the stream — ``True`` where the value
+            was known and out of tolerance. Feeds both the strip of violations and, through
+            the same bounds, the colour of the readout.
     """
 
+    exercise: Exercise
     calibration: Calibration
     seam: Seam
     grid: SeamGrid
     projection: Projection
     gridded: GriddedPass
+    seam_px: np.ndarray
+    corridor_halfwidth_px: float
+    violations: dict[str, np.ndarray]
 
     @classmethod
     def build(cls, package: LoadedPackage, exercise: Exercise) -> PassAnalysis:
@@ -113,12 +152,17 @@ class PassAnalysis:
         grid = SeamGrid.over(seam)
         x_mm, y_mm = calibration.to_mm(package.stream.x_px, package.stream.y_px)
         projection = project_to_seam(x_mm, y_mm, seam)
+        gridded = grid_pass(projection, package.stream, grid)
         return cls(
+            exercise=exercise,
             calibration=calibration,
             seam=seam,
             grid=grid,
             projection=projection,
-            gridded=grid_pass(projection, package.stream, grid),
+            gridded=gridded,
+            seam_px=seam_in_frame_px(seam, calibration),
+            corridor_halfwidth_px=exercise.corridor_halfwidth_mm * calibration.px_per_mm,
+            violations=per_sample_violations(projection, package.stream, gridded, exercise),
         )
 
     def speed_at(self, s_mm: float) -> float:
@@ -138,11 +182,13 @@ class PassAnalysis:
 
 
 class VideoCanvas(QWidget):
-    """A widget that paints one video frame, centred and in proportion.
+    """A widget that paints one video frame, centred and in proportion, with the overlay on it.
 
     The frame is drawn through :meth:`frame_to_widget` rather than stretched to fill, so the
     picture keeps its aspect ratio at any window size and so that the mapping from frame
-    pixels to widget pixels exists as a value other code can use.
+    pixels to widget pixels exists as a value the overlay can be placed with. The canvas
+    itself draws nothing but the frame: the markup is an :class:`~weldtrainer.ui.overlay.
+    OverlayPainter` handed to it, and the canvas only tells it which sample is current.
     """
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -153,12 +199,20 @@ class VideoCanvas(QWidget):
         """
         super().__init__(parent)
         self._frame: QImage | None = None
+        self._overlay: OverlayPainter | None = None
+        self._current_index: int = -1
+        self._trail: tuple[int, int] = (0, 0)
         self.setMinimumSize(320, 180)
 
     @property
     def frame(self) -> QImage | None:
         """The frame currently displayed, or ``None`` before the first one arrives."""
         return self._frame
+
+    @property
+    def overlay(self) -> OverlayPainter | None:
+        """The markup drawn over the frame, or ``None`` when there is nothing to draw."""
+        return self._overlay
 
     def set_frame(self, image: QImage) -> None:
         """Show a new frame.
@@ -167,6 +221,28 @@ class VideoCanvas(QWidget):
             image: The decoded frame. A null image clears the canvas.
         """
         self._frame = None if image.isNull() else image
+        self.update()
+
+    def set_overlay(self, scene: OverlayScene | None) -> None:
+        """Install the markup to draw over the frame, or remove it.
+
+        Args:
+            scene: The frame-pixel geometry of the overlay, or ``None`` for a bare picture.
+        """
+        self._overlay = None if scene is None else OverlayPainter(scene)
+        self.update()
+
+    def set_overlay_state(self, *, current_index: int, trail: tuple[int, int]) -> None:
+        """Move the overlay to a moment in the pass.
+
+        Args:
+            current_index: Index of the sample nearest the displayed frame, or ``-1``.
+            trail: The ``(lo, hi)`` half-open slice of samples behind that moment.
+        """
+        if (current_index, trail) == (self._current_index, self._trail):
+            return
+        self._current_index = current_index
+        self._trail = trail
         self.update()
 
     def frame_to_widget(self) -> QTransform:
@@ -194,7 +270,12 @@ class VideoCanvas(QWidget):
         return transform
 
     def paintEvent(self, event: QPaintEvent) -> None:
-        """Paint the current frame.
+        """Paint the current frame and the markup over it.
+
+        The frame is drawn *through* the transform; the overlay is drawn **after** the
+        transform has been dropped, and only uses it to map points. That is the whole reason
+        the markup keeps its line widths, its marker and its opacity at any window size — see
+        the module docstring of :mod:`weldtrainer.ui.overlay`.
 
         Args:
             event: The paint event; the whole widget is repainted regardless of its region,
@@ -205,19 +286,38 @@ class VideoCanvas(QWidget):
         if self._frame is None:
             return
 
+        transform = self.frame_to_widget()
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        painter.setTransform(self.frame_to_widget())
+        painter.setTransform(transform)
         painter.drawImage(QPoint(0, 0), self._frame)
+        painter.resetTransform()
+
+        if self._overlay is None:
+            return
+        # The markup belongs to the picture, so it is kept inside it: a Ghost from a package
+        # that does not match this one would otherwise sprawl across the letterbox instead of
+        # being visibly off the seam.
+        painter.setClipRect(transform.mapRect(QRectF(self._frame.rect())))
+        self._overlay.paint(
+            painter, transform, current_index=self._current_index, trail=self._trail
+        )
 
 
 class PlayerWindow(QMainWindow):
-    """The playback window: canvas, transport controls and the readout under them."""
+    """The playback window: the canvas, the transport block and the readout under them.
+
+    Top to bottom: the frame with its markup, the strip of violations, the play button and the
+    slider, the strip's legend, and the numbers. The strip and the slider share a column of the
+    transport grid so that they also share a horizontal axis — a mark on the strip sits above
+    the slider position that shows the frame it belongs to.
+    """
 
     def __init__(
         self,
         package: LoadedPackage,
         exercise: Exercise | None = None,
         *,
+        ghost: LoadedPackage | None = None,
         parent: QWidget | None = None,
     ) -> None:
         """Open a window on one recording package.
@@ -226,15 +326,21 @@ class PlayerWindow(QMainWindow):
             package: The loaded package to play.
             exercise: The exercise, if one was supplied. Without it the window still plays the
                 video and still shows what the package alone knows — time, frame, angle,
-                distance, validity — but not the seam-relative values, which do not exist
-                until a seam does.
+                distance, validity, and the electrode with its trail, all of which are in the
+                package — but not the seam, the corridor, the tolerance colours or the strip
+                of violations, none of which exist until an exercise does.
+            ghost: The instructor's package, if one was supplied. Its trajectory is
+                re-projected into this package's frame; it needs no exercise, only the two
+                calibrations.
             parent: Parent widget, if any.
         """
         super().__init__(parent)
         self._package = package
+        self._ghost = ghost
         self._analysis = None if exercise is None else PassAnalysis.build(package, exercise)
         self._dragging = False
         self._priming = False
+        self._readout_color: dict[str, str] = {}
 
         meta = package.meta
         self.setWindowTitle(
@@ -243,8 +349,10 @@ class PlayerWindow(QMainWindow):
         self._canvas = VideoCanvas(self)
         self._play_button = QPushButton("▶ Play", self)
         self._timeline = QSlider(Qt.Orientation.Horizontal, self)
+        self._violations = TimelineBar(self)
         self._readout: dict[str, QLabel] = {}
         self._build_layout()
+        self._build_overlay()
 
         self._sink = QVideoSink(self)
         self._player = QMediaPlayer(self)
@@ -270,10 +378,20 @@ class PlayerWindow(QMainWindow):
         """The seam-relative analysis, or ``None`` when no exercise was supplied."""
         return self._analysis
 
+    @property
+    def canvas(self) -> VideoCanvas:
+        """The widget the frame and the overlay are painted on."""
+        return self._canvas
+
+    @property
+    def violations(self) -> TimelineBar:
+        """The strip of out-of-tolerance stretches above the slider."""
+        return self._violations
+
     # --- construction -----------------------------------------------------------------
 
     def _build_layout(self) -> None:
-        """Assemble the canvas, the transport row and the readout grid."""
+        """Assemble the canvas, the transport block and the readout grid."""
         self._play_button.clicked.connect(self._toggle_playback)
         # Without this the button keeps the keyboard focus and swallows the space bar, which
         # would then toggle playback twice.
@@ -285,9 +403,20 @@ class PlayerWindow(QMainWindow):
         self._timeline.sliderMoved.connect(self._on_slider_moved)
         self._timeline.sliderReleased.connect(self._on_slider_released)
 
-        transport = QHBoxLayout()
-        transport.addWidget(self._play_button)
-        transport.addWidget(self._timeline, stretch=1)
+        # A grid rather than a row, so that the strip of violations sits in the slider's own
+        # column: the two share a time axis, and a strip offset by the width of a button
+        # would put every mark somewhere other than where the slider says it is.
+        legend = QLabel(TimelineBar.legend_html(), self)
+        legend.setTextFormat(Qt.TextFormat.RichText)
+        transport = QGridLayout()
+        transport.addWidget(self._violations, 0, 1)
+        transport.addWidget(self._play_button, 1, 0)
+        transport.addWidget(self._timeline, 1, 1)
+        transport.addWidget(legend, 2, 1)
+        transport.setColumnStretch(1, 1)
+        if self._analysis is None:
+            self._violations.hide()
+            legend.hide()
 
         readout = QGridLayout()
         # The system's own fixed-width font, asked for by role rather than by name: the
@@ -317,6 +446,40 @@ class PlayerWindow(QMainWindow):
         QShortcut(QKeySequence(Qt.Key.Key_Space), self, self._toggle_playback)
         self.statusBar().showMessage(self._loaded_message())
 
+    def _build_overlay(self) -> None:
+        """Compute the markup once and hand it to the canvas.
+
+        Every conversion here is millimetres-to-frame-pixels or one calibration to another,
+        and none of it depends on the size of the window — which is exactly why it happens on
+        open and not in a paint event.
+
+        The scene is built from whatever is available. The seam and its corridor need the
+        exercise; the electrode and its trail are in the package itself; the Ghost needs only
+        the two calibrations. Each is drawn when it can be, and left out when it cannot.
+        """
+        analysis = self._analysis
+        self._canvas.set_overlay(
+            OverlayScene(
+                seam_px=None if analysis is None else analysis.seam_px,
+                corridor_halfwidth_px=0.0 if analysis is None else analysis.corridor_halfwidth_px,
+                track_px=track_in_frame_px(self._package.stream),
+                ghost_px=None
+                if self._ghost is None
+                else ghost_in_frame_px(self._ghost, Calibration.from_meta(self._package.meta)),
+            )
+        )
+        if analysis is None:
+            return
+
+        start_ms = self._package.meta.video_start_ts_ms
+        t_ms = self._package.stream.t_ms
+        self._violations.set_violations(
+            {
+                name: (t_ms[mask] - start_ms).astype(np.float64)
+                for name, mask in analysis.violations.items()
+            }
+        )
+
     def _connect_signals(self) -> None:
         """Wire the media player to the canvas, the timeline and the readout."""
         self._sink.videoFrameChanged.connect(self._on_frame)
@@ -329,7 +492,8 @@ class PlayerWindow(QMainWindow):
         """Return the status-bar line describing what was loaded.
 
         Returns:
-            A one-line summary of the package, the exercise and the loader's findings.
+            A one-line summary of the package, the exercise, the Ghost and the loader's
+            findings.
         """
         stream = self._package.stream
         issues = len(self._package.report.issues)
@@ -338,9 +502,32 @@ class PlayerWindow(QMainWindow):
             "no exercise — seam values unavailable"
             if self._analysis is None
             else f"seam {self._analysis.seam.length_mm:.1f} mm, {len(self._analysis.grid)} cells",
+            self._ghost_message(),
             f"{issues} loader issue(s)" if issues else "no loader issues",
         ]
-        return "  |  ".join(parts)
+        return "  |  ".join(part for part in parts if part)
+
+    def _ghost_message(self) -> str:
+        """Return the status-bar fragment describing the reference package.
+
+        A Ghost recorded for a different exercise is not a reason to fail — the geometry still
+        converts, and the operator may well have loaded it on purpose — but it is a reason to
+        say so out loud. Comparing a pass against a reference for another exercise means
+        nothing, and the one thing worse than not knowing it is not being told.
+
+        Returns:
+            The fragment, or an empty string when no Ghost was supplied.
+        """
+        ghost = self._ghost
+        if ghost is None:
+            return ""
+        summary = f"ghost {ghost.meta.attempt_id} ({len(ghost.stream)} samples)"
+        if ghost.meta.exercise_id != self._package.meta.exercise_id:
+            return (
+                f"{summary} — WARNING: it was recorded for exercise "
+                f"{ghost.meta.exercise_id!r}, this pass for {self._package.meta.exercise_id!r}"
+            )
+        return summary
 
     # --- transport --------------------------------------------------------------------
 
@@ -390,10 +577,14 @@ class PlayerWindow(QMainWindow):
     def _on_duration_changed(self, duration_ms: int) -> None:
         """Resize the timeline to the length of the video.
 
+        The strip of violations is given the same duration, so that a mark on it sits above
+        the slider position that shows the frame it belongs to.
+
         Args:
             duration_ms: Duration reported by the player, in milliseconds.
         """
         self._timeline.setRange(0, max(0, duration_ms))
+        self._violations.set_duration_ms(duration_ms)
 
     def _on_position_changed(self, position_ms: int) -> None:
         """Follow the player along the timeline.
@@ -436,18 +627,25 @@ class PlayerWindow(QMainWindow):
         self._refresh_readout()
 
     def _refresh_readout(self) -> None:
-        """Recompute every displayed value from the player's current position.
+        """Recompute every displayed value, and the overlay's moment, from the position.
 
         Recomputed, never advanced: this is what makes a seek in either direction correct by
-        construction. The position is turned into an absolute timestamp with the package's
-        ``video_start_ts_ms`` and matched against the stream by
-        :func:`~weldtrainer.domain.sync.sample_index_at`.
+        construction, for the markup as much as for the numbers. The position is turned into
+        an absolute timestamp with the package's ``video_start_ts_ms`` and matched against the
+        stream by :func:`~weldtrainer.domain.sync.sample_index_at`; the trail is the window of
+        :data:`~weldtrainer.ui.overlay.TRAIL_DURATION_MS` ending at that same moment, cut by
+        :func:`~weldtrainer.domain.sync.sample_range`. Neither carries anything over from the
+        previous frame.
         """
         meta = self._package.meta
         stream = self._package.stream
         position_ms = int(self._player.position())
         absolute_ms = meta.video_start_ts_ms + position_ms
         index = sample_index_at(stream.t_ms, absolute_ms)
+        self._canvas.set_overlay_state(
+            current_index=index,
+            trail=sample_range(stream.t_ms, absolute_ms - TRAIL_DURATION_MS, absolute_ms),
+        )
 
         self._readout["time"].setText(
             f"{_clock(position_ms)}  (abs {absolute_ms})"
@@ -456,25 +654,67 @@ class PlayerWindow(QMainWindow):
 
         if index < 0:
             for key in ("sample", "s", "d", "angle", "dist", "speed", "valid"):
-                self._readout[key].setText(_MISSING)
+                self._set_value(key, math.nan)
             return
 
         offset_ms = int(stream.t_ms[index]) - absolute_ms
         self._readout["sample"].setText(f"#{index}  ({offset_ms:+d} ms)")
-        self._readout["angle"].setText(_number(float(stream.angle_deg[index])))
-        self._readout["dist"].setText(_number(float(stream.dist_mm[index])))
+        self._set_value("angle", float(stream.angle_deg[index]))
+        self._set_value("dist", float(stream.dist_mm[index]))
         self._readout["valid"].setText("yes" if bool(stream.valid[index]) else "no")
 
         analysis = self._analysis
         if analysis is None:
             for key in ("s", "d", "speed"):
-                self._readout[key].setText(_MISSING)
+                self._set_value(key, math.nan)
             return
 
         s_mm = float(analysis.projection.s_mm[index])
-        self._readout["s"].setText(_number(s_mm))
-        self._readout["d"].setText(_number(float(analysis.projection.d_mm[index])))
-        self._readout["speed"].setText(_number(analysis.speed_at(s_mm)))
+        self._set_value("s", s_mm)
+        self._set_value("d", float(analysis.projection.d_mm[index]))
+        self._set_value("speed", analysis.speed_at(s_mm))
+
+    def _set_value(self, key: str, value: float) -> None:
+        """Write one measured value into the readout, marked against its tolerance.
+
+        A value the exercise puts a band on is shown with a tick or a cross and coloured; the
+        mark is not decoration but the accessible half of the indication, since colour alone
+        survives neither a projector nor colour-blindness. An unmeasured value gets neither: a
+        ``NaN`` says the sensor was down, not that the welder was wrong.
+
+        The bounds come from :func:`~weldtrainer.domain.scoring.parameter_bounds`, read afresh
+        on every refresh, so nothing here can disagree with the score.
+
+        Args:
+            key: Which readout field to write.
+            value: The value, possibly ``NaN``.
+        """
+        label = self._readout[key]
+        parameter = _SCORED_READOUT_FIELDS.get(key)
+        analysis = self._analysis
+        if parameter is None or analysis is None:
+            label.setText(_number(value))
+            self._colour_value(key, None)
+            return
+
+        mark = tolerance_mark(value, parameter_bounds(analysis.exercise, parameter))
+        label.setText(f"{_number(value)} {mark.mark}".rstrip())
+        self._colour_value(key, None if mark.color is None else mark.color.name())
+
+    def _colour_value(self, key: str, colour: str | None) -> None:
+        """Set the colour of one readout label, and only when it actually changes.
+
+        Args:
+            key: Which readout field to colour.
+            colour: The colour as ``#rrggbb``, or ``None`` for the theme's own text colour.
+        """
+        sheet = "" if colour is None else f"color: {colour};"
+        if self._readout_color.get(key) == sheet:
+            return
+        # Restyling a label is not free and the readout is refreshed with every position
+        # change, so it is done on a change of verdict rather than thirty times a second.
+        self._readout_color[key] = sheet
+        self._readout[key].setStyleSheet(sheet)
 
 
 def _number(value: float, digits: int = 2) -> str:
@@ -504,12 +744,18 @@ def _clock(position_ms: int) -> str:
     return f"{minutes}:{seconds:02d}.{milliseconds:03d}"
 
 
-def run_player(package: LoadedPackage, exercise: Exercise | None = None) -> int:
+def run_player(
+    package: LoadedPackage,
+    exercise: Exercise | None = None,
+    *,
+    ghost: LoadedPackage | None = None,
+) -> int:
     """Open the player on a package and run until the window is closed.
 
     Args:
         package: The loaded recording package.
         exercise: The exercise, if one was supplied.
+        ghost: The instructor's package, if one was supplied.
 
     Returns:
         The Qt application's exit code.
@@ -518,7 +764,7 @@ def run_player(package: LoadedPackage, exercise: Exercise | None = None) -> int:
     if application is None:
         application = QApplication(sys.argv[:1])
 
-    window = PlayerWindow(package, exercise)
+    window = PlayerWindow(package, exercise, ghost=ghost)
     window.resize(1024, 720)
     window.show()
     return int(application.exec())
