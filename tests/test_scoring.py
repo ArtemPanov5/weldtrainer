@@ -16,10 +16,15 @@ from typing import Any
 import numpy as np
 import pytest
 
-from weldtrainer.domain.geometry import Seam, project_to_seam
+from weldtrainer.domain.geometry import Projection, Seam, project_to_seam
 from weldtrainer.domain.grid import GriddedPass, SeamGrid, grid_pass
 from weldtrainer.domain.models import Exercise, MetricsStream
-from weldtrainer.domain.scoring import PARAMETER_NAMES, score_pass
+from weldtrainer.domain.scoring import (
+    PARAMETER_NAMES,
+    parameter_bounds,
+    per_sample_violations,
+    score_pass,
+)
 
 SEAM_10 = [(0.0, 0.0), (10.0, 0.0)]
 SEAM_10_5 = [(0.0, 0.0), (10.5, 0.0)]
@@ -117,6 +122,72 @@ def step_at(threshold_mm: float, before: float, after: float) -> np.ndarray:
     """
     positions = ramp(0.0, 10.0)
     return np.where(positions < threshold_mm, before, after)
+
+
+def projected_pass(
+    *,
+    polyline: list[tuple[float, float]] = SEAM_10,
+    d_mm: np.ndarray | float = 0.0,
+    angle_deg: np.ndarray | float = 75.0,
+    dist_mm: np.ndarray | float = 3.0,
+) -> tuple[Projection, MetricsStream, GriddedPass]:
+    """Build the same pass as :func:`gridded_pass`, keeping what it was built from.
+
+    :func:`~weldtrainer.domain.scoring.per_sample_violations` works on the stream rather than
+    on the grid, so it needs the two intermediate values the gridded pass is derived from.
+
+    Args:
+        polyline: The seam to run along.
+        d_mm: Lateral offset from the seam axis, scalar or one value per sample.
+        angle_deg: Electrode angle, scalar or one value per sample.
+        dist_mm: Distance to the workpiece, scalar or one value per sample.
+
+    Returns:
+        The projection, the stream and the gridded pass.
+    """
+    seam = Seam.from_polyline(polyline)
+    x_mm = ramp(0.0, seam.length_mm)
+    shape = x_mm.shape
+
+    def spread(value: np.ndarray | float) -> np.ndarray:
+        return np.broadcast_to(np.asarray(value, dtype=np.float64), shape).astype(np.float64)
+
+    y_mm = spread(d_mm)
+    stream = MetricsStream(
+        t_ms=np.arange(shape[0], dtype=np.int64) * SAMPLE_STEP_MS,
+        x_px=x_mm.copy(),
+        y_px=y_mm.copy(),
+        angle_deg=spread(angle_deg),
+        dist_mm=spread(dist_mm),
+        valid=np.ones(shape, dtype=np.bool_),
+    )
+    projection = project_to_seam(x_mm, y_mm, seam)
+    return projection, stream, grid_pass(projection, stream, SeamGrid.over(seam))
+
+
+def _with_speed(gridded: GriddedPass, speed_mm_s: np.ndarray) -> GriddedPass:
+    """Return the same gridded pass with a different per-cell speed.
+
+    Rewriting the speed by hand is how the tests below reach the two cases the kit only shows
+    once each: a single cell far outside the band, and a cell whose speed nobody measured.
+
+    Args:
+        gridded: The pass to copy.
+        speed_mm_s: The per-cell speeds to put in its place.
+
+    Returns:
+        The copy.
+    """
+    return GriddedPass(
+        grid=gridded.grid,
+        d_mm=gridded.d_mm,
+        angle_deg=gridded.angle_deg,
+        dist_mm=gridded.dist_mm,
+        speed_mm_s=speed_mm_s,
+        sample_count=gridded.sample_count,
+        dwell_ms=gridded.dwell_ms,
+        traversed_unsampled=gridded.traversed_unsampled,
+    )
 
 
 # --- the share of length ------------------------------------------------------------------
@@ -393,3 +464,236 @@ def test_asking_the_score_for_a_parameter_that_was_not_scored_is_rejected() -> N
 
     with pytest.raises(ValueError, match="unknown parameter"):
         score.by_name("penetration")
+
+
+# --- the tolerance bounds, published for whoever draws them ---------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("trajectory", (-1.0, 1.0)),
+        ("angle", (70.0, 85.0)),
+        ("distance", (2.0, 5.0)),
+        ("speed", (1.5, 4.0)),
+    ],
+)
+def test_each_parameter_reports_the_band_the_config_states(
+    name: str, expected: tuple[float, float]
+) -> None:
+    low, high = parameter_bounds(make_exercise(), name)
+
+    assert (low, high) == pytest.approx(expected)
+
+
+def test_the_trajectory_band_is_the_corridor_half_width_mirrored() -> None:
+    # The one asymmetric parameter: the config gives a half-width, the band is signed.
+    exercise = make_exercise(corridor_halfwidth_mm=2.5)
+
+    low, high = parameter_bounds(exercise, "trajectory")
+
+    assert (low, high) == pytest.approx((-2.5, 2.5))
+    assert low == pytest.approx(-high)
+
+
+def test_editing_the_config_moves_the_bounds_without_touching_code() -> None:
+    widened = make_exercise(angle_range_deg=[60.0, 95.0])
+
+    assert parameter_bounds(widened, "angle") == pytest.approx((60.0, 95.0))
+
+
+def test_asking_for_the_bounds_of_an_unknown_parameter_is_rejected() -> None:
+    with pytest.raises(ValueError, match="unknown parameter"):
+        parameter_bounds(make_exercise(), "penetration")
+
+
+def test_the_score_and_the_bounds_are_read_from_the_same_place() -> None:
+    # Not a tautology: it is the reason parameter_bounds exists. A value one hair outside the
+    # published band must also be outside the band the score is computed with, or the colour
+    # on the frame and the number in the report would disagree.
+    exercise = make_exercise()
+    low, high = parameter_bounds(exercise, "angle")
+
+    just_inside = score_pass(gridded_pass(angle_deg=high), exercise)
+    just_outside = score_pass(gridded_pass(angle_deg=np.nextafter(high, np.inf)), exercise)
+
+    assert just_inside.by_name("angle").score == pytest.approx(1.0)
+    assert just_outside.by_name("angle").score == pytest.approx(0.0)
+    assert low < high
+
+
+# --- per-sample violations ------------------------------------------------------------------
+
+
+def test_a_pass_inside_every_tolerance_violates_nothing() -> None:
+    projection, stream, gridded = projected_pass()
+
+    violations = per_sample_violations(projection, stream, gridded, make_exercise())
+
+    assert sorted(violations) == sorted(PARAMETER_NAMES)
+    for name, flags in violations.items():
+        assert flags.shape == (len(stream),), name
+        assert flags.dtype == np.dtype(np.bool_), name
+        assert not flags.any(), name
+
+
+@pytest.mark.parametrize(
+    ("parameter", "field", "value"),
+    [
+        ("angle", "angle_deg", 95.0),
+        ("angle", "angle_deg", 60.0),
+        ("distance", "dist_mm", 7.0),
+        ("distance", "dist_mm", 0.5),
+    ],
+)
+def test_a_value_outside_its_band_is_flagged_on_every_sample(
+    parameter: str, field: str, value: float
+) -> None:
+    projection, stream, gridded = projected_pass(**{field: value})
+
+    violations = per_sample_violations(projection, stream, gridded, make_exercise())
+
+    assert violations[parameter].all()
+    assert not violations["trajectory"].any()
+
+
+@pytest.mark.parametrize("parameter", ["angle", "distance"])
+@pytest.mark.parametrize("edge", ["low", "high"])
+def test_a_value_exactly_on_a_bound_is_not_a_violation(parameter: str, edge: str) -> None:
+    # The band is inclusive, here as in the score. A pass sitting exactly on the limit is
+    # welding at the limit, not outside it.
+    exercise = make_exercise()
+    low, high = parameter_bounds(exercise, parameter)
+    field = {"angle": "angle_deg", "distance": "dist_mm"}[parameter]
+    projection, stream, gridded = projected_pass(**{field: low if edge == "low" else high})
+
+    violations = per_sample_violations(projection, stream, gridded, exercise)
+
+    assert not violations[parameter].any()
+
+
+def test_a_value_one_step_outside_a_bound_is_a_violation() -> None:
+    # The other side of the test above: the boundary is where the verdict changes, and it
+    # changes at the smallest representable step past it.
+    exercise = make_exercise()
+    _, high = parameter_bounds(exercise, "distance")
+    projection, stream, gridded = projected_pass(dist_mm=np.nextafter(high, np.inf))
+
+    violations = per_sample_violations(projection, stream, gridded, exercise)
+
+    assert violations["distance"].all()
+
+
+def test_an_unmeasured_value_is_not_counted_as_a_violation() -> None:
+    # The point of the whole function: a sensor that dropped out is not a mistake the welder
+    # made. NaN comes back False, exactly like a value in tolerance.
+    angle = step_at(5.0, 75.0, np.nan)
+    projection, stream, gridded = projected_pass(angle_deg=angle)
+
+    violations = per_sample_violations(projection, stream, gridded, make_exercise())
+
+    assert not violations["angle"].any()
+    assert np.isnan(stream.angle_deg).sum() > 0
+
+
+def test_an_unmeasured_value_is_not_a_violation_even_when_the_band_is_impossible() -> None:
+    # Guards the implementation rather than the rule: comparing NaN against anything is False,
+    # so a band nothing can satisfy must still leave the NaN samples unflagged.
+    exercise = make_exercise(dist_range_mm=[10.0, 11.0])
+    projection, stream, gridded = projected_pass(dist_mm=np.nan)
+
+    violations = per_sample_violations(projection, stream, gridded, exercise)
+
+    assert not violations["distance"].any()
+
+
+def test_the_trajectory_violation_follows_the_lateral_deviation() -> None:
+    # d is signed, and the corridor is symmetric: the same excursion counts on either side.
+    exercise = make_exercise(corridor_halfwidth_mm=1.0)
+    projection, stream, gridded = projected_pass(d_mm=step_at(5.0, 0.5, -1.5))
+
+    violations = per_sample_violations(projection, stream, gridded, exercise)
+
+    flagged = violations["trajectory"]
+    assert flagged.any()
+    assert np.array_equal(flagged, np.abs(projection.d_mm) > 1.0)
+
+
+def test_the_speed_of_a_sample_is_the_speed_of_the_cell_it_landed_in() -> None:
+    # Speed is measured over a cell, not over a sample, so it has to be spread back over the
+    # samples that fall in that cell before a sample can be judged on it. One cell is given an
+    # impossible speed and exactly its own samples must come back flagged — no more, no fewer.
+    exercise = make_exercise()
+    projection, stream, gridded = projected_pass()
+    speed = gridded.speed_mm_s.copy()
+    speed[3] = 100.0
+    one_fast_cell = _with_speed(gridded, speed)
+
+    violations = per_sample_violations(projection, stream, one_fast_cell, exercise)
+
+    expected = gridded.grid.cell_of(projection.s_mm) == 3
+    assert expected.sum() == SAMPLES_PER_MM
+    assert np.array_equal(violations["speed"], expected)
+
+
+def test_a_sample_whose_cell_has_no_speed_is_not_a_speed_violation() -> None:
+    # A cell crossed while the stream was down has no speed; the samples pointing at it must
+    # come back unknown rather than be judged against a number nobody measured.
+    exercise = make_exercise(speed_range_mm_s=[2.5, 4.0])
+    projection, stream, gridded = projected_pass()
+    silenced = _with_speed(gridded, np.full_like(gridded.speed_mm_s, np.nan))
+
+    violations = per_sample_violations(projection, stream, silenced, exercise)
+
+    assert not violations["speed"].any()
+
+
+def test_a_sample_with_no_position_violates_nothing_it_is_measured_by() -> None:
+    # No coordinates means no d and no cell, so neither trajectory nor speed can be judged;
+    # the angle recorded at that moment still can be.
+    exercise = make_exercise(speed_range_mm_s=[2.5, 4.0], angle_range_deg=[70.0, 85.0])
+    projection, stream, gridded = projected_pass(angle_deg=95.0)
+    blinded = MetricsStream(
+        t_ms=stream.t_ms,
+        x_px=np.full_like(stream.x_px, np.nan),
+        y_px=np.full_like(stream.y_px, np.nan),
+        angle_deg=stream.angle_deg,
+        dist_mm=stream.dist_mm,
+        valid=stream.valid,
+    )
+    blind_projection = Projection(
+        s_mm=np.full_like(projection.s_mm, np.nan),
+        d_mm=np.full_like(projection.d_mm, np.nan),
+        segment=np.full_like(projection.segment, -1),
+    )
+
+    violations = per_sample_violations(blind_projection, blinded, gridded, exercise)
+
+    assert not violations["trajectory"].any()
+    assert not violations["speed"].any()
+    assert violations["angle"].all()
+
+
+def test_violations_and_the_score_agree_on_which_side_of_the_bound_a_value_is() -> None:
+    # The two look at different granularities — a sample against a cell median — but on a pass
+    # that holds one value the whole way they must reach the same verdict.
+    exercise = make_exercise()
+    projection, stream, gridded = projected_pass(angle_deg=95.0)
+
+    violations = per_sample_violations(projection, stream, gridded, exercise)
+    score = score_pass(gridded, exercise)
+
+    assert violations["angle"].all()
+    assert score.by_name("angle").score == pytest.approx(0.0)
+
+
+def test_a_projection_and_a_stream_of_different_lengths_are_rejected() -> None:
+    projection, stream, gridded = projected_pass()
+    shorter = Projection(
+        s_mm=projection.s_mm[:-1].copy(),
+        d_mm=projection.d_mm[:-1].copy(),
+        segment=projection.segment[:-1].copy(),
+    )
+
+    with pytest.raises(ValueError, match="same length"):
+        per_sample_violations(shorter, stream, gridded, make_exercise())

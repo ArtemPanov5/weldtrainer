@@ -22,9 +22,9 @@ from typing import Final
 
 import numpy as np
 
-from weldtrainer.domain.geometry import Seam
+from weldtrainer.domain.geometry import Projection, Seam
 from weldtrainer.domain.grid import GriddedPass
-from weldtrainer.domain.models import Exercise
+from weldtrainer.domain.models import Exercise, MetricsStream
 
 SUPPORTED_SCORE_RULE: Final[str] = "share_of_length_in_range"
 """The one ``score_rule`` this module implements (``FORMAT.md`` §7).
@@ -81,6 +81,135 @@ _PARAMETERS: Final[tuple[_Parameter, ...]] = (
 
 PARAMETER_NAMES: Final[tuple[str, ...]] = tuple(parameter.name for parameter in _PARAMETERS)
 """The parameters this module knows how to score, in report order."""
+
+
+def parameter_bounds(exercise: Exercise, name: str) -> tuple[float, float]:
+    """Return the inclusive tolerance band of one scored parameter.
+
+    This is the single place any part of the application asks what "in tolerance" means. The
+    overlay colours a live value with the very band :func:`score_pass` compares against, so
+    the colour on the screen and the number in the report cannot drift apart — and neither of
+    them can be pinned to a constant, because the band is read out of ``exercise`` on every
+    call.
+
+    Args:
+        exercise: The parsed ``exercise.json``.
+        name: One of :data:`PARAMETER_NAMES`.
+
+    Returns:
+        The inclusive ``(lo, hi)`` band. ``trajectory`` is the asymmetric case the config
+        itself introduces: it is stated as a half-width around the seam axis, and comes back
+        as ``(-half, +half)``.
+
+    Raises:
+        ValueError: If the name is not one of :data:`PARAMETER_NAMES`.
+    """
+    for parameter in _PARAMETERS:
+        if parameter.name == name:
+            return parameter.bounds(exercise)
+    raise ValueError(
+        f"unknown parameter {name!r}; expected one of {', '.join(PARAMETER_NAMES)}"
+    )
+
+
+def per_sample_violations(
+    projection: Projection,
+    stream: MetricsStream,
+    gridded: GriddedPass,
+    exercise: Exercise,
+) -> dict[str, np.ndarray]:
+    """Mark, sample by sample, where a parameter was measured outside its tolerance.
+
+    The score is a share of seam *length* and lives on the grid; this is the same verdict
+    projected back onto the stream's own time axis, which is what a timeline of violations and
+    a live readout need. The two agree by construction on the bounds — both go through
+    :func:`parameter_bounds` — but not on the granularity, and they are not meant to: a cell
+    is scored on the median of the samples in it, while a sample here is judged on itself.
+
+    **A ``NaN`` is not a violation.** An unmeasured value says nothing about the welding, and
+    painting it as an error would blame the welder for a sensor that dropped out. It comes
+    back ``False``, exactly like a value in tolerance, and the difference between "known and
+    good" and "not known" is left to whoever also has the coverage masks.
+
+    Three of the four quantities are per-sample measurements and are taken as they are. Speed
+    is not: it is derived from the time spent in a **cell**, so it is spread back over the
+    samples that fall in that cell, and a sample whose ``s`` is unknown — or that landed in a
+    cell crossed while the stream was down — has no speed and cannot violate anything.
+
+    Args:
+        projection: The pass projected onto the seam, sample for sample with ``stream``.
+        stream: The metrics of the same package.
+        gridded: The same pass reduced onto the seam grid; the source of the per-cell speed.
+        exercise: The parsed ``exercise.json``.
+
+    Returns:
+        One boolean array per name in :data:`PARAMETER_NAMES`, each as long as the stream and
+        ``True`` only where the value is both known and outside its band.
+
+    Raises:
+        ValueError: If the projection and the stream have different lengths.
+    """
+    if len(projection) != len(stream):
+        raise ValueError(
+            f"projection and stream must be the same length, got {len(projection)} "
+            f"and {len(stream)}"
+        )
+
+    # The per-sample twin of the correspondence in the module docstring. It is spelled out
+    # rather than derived from _Parameter.field, because those names address arrays on a
+    # GriddedPass and these address three different objects — and because speed has no
+    # per-sample array at all.
+    values: dict[str, np.ndarray] = {
+        "trajectory": projection.d_mm,
+        "angle": stream.angle_deg,
+        "distance": stream.dist_mm,
+        "speed": _speed_per_sample(projection, gridded),
+    }
+    return {
+        name: _outside_bounds(values[name], *parameter_bounds(exercise, name))
+        for name in PARAMETER_NAMES
+    }
+
+
+def _speed_per_sample(projection: Projection, gridded: GriddedPass) -> np.ndarray:
+    """Spread the per-cell speed back over the samples that produced it.
+
+    Args:
+        projection: The pass projected onto the seam.
+        gridded: The same pass on the grid.
+
+    Returns:
+        ``(N,)`` ``float64`` speeds in mm/s; ``NaN`` where the sample has no distance along
+        the seam, or where its cell has no measured speed.
+    """
+    cell = gridded.grid.cell_of(projection.s_mm)
+    speed = np.full(cell.shape[0], np.nan, dtype=np.float64)
+    # -1 means "no cell"; left to numpy it would index the last cell of the grid and hand the
+    # sample a speed measured at the far end of the seam.
+    placed = cell >= 0
+    speed[placed] = gridded.speed_mm_s[cell[placed]]
+    return speed
+
+
+def _outside_bounds(values: np.ndarray, low: float, high: float) -> np.ndarray:
+    """Flag the known values that fall outside an inclusive band.
+
+    Compared on the known subset rather than over the whole array, for the reason given in
+    :func:`_score_parameter`: a ``NaN`` never reaches the comparison.
+
+    Args:
+        values: The measured values, possibly with ``NaN`` entries.
+        low: Lower bound, inclusive.
+        high: Upper bound, inclusive.
+
+    Returns:
+        ``(N,)`` boolean array, ``True`` where the value is finite and out of band.
+    """
+    known = np.isfinite(values)
+    outside = np.zeros(values.shape[0], dtype=np.bool_)
+    measured = values[known]
+    outside[known] = (measured < low) | (measured > high)
+    return outside
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,7 +366,7 @@ def _score_parameter(
     Returns:
         The parameter's score.
     """
-    low, high = parameter.bounds(exercise)
+    low, high = parameter_bounds(exercise, parameter.name)
     values: np.ndarray = getattr(gridded, parameter.field)
     covered = gridded.covered(parameter.field)
 

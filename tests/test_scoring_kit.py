@@ -15,11 +15,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from weldtrainer.domain.geometry import Calibration, Seam, project_to_seam
+from weldtrainer.domain.geometry import Calibration, Projection, Seam, project_to_seam
 from weldtrainer.domain.grid import GriddedPass, SeamGrid, grid_pass
 from weldtrainer.domain.loader import load_exercise, load_package
-from weldtrainer.domain.models import Exercise
-from weldtrainer.domain.scoring import score_pass
+from weldtrainer.domain.models import Exercise, MetricsStream
+from weldtrainer.domain.scoring import PARAMETER_NAMES, per_sample_violations, score_pass
 
 PACKAGES = ("ghost_01", "attempt_01", "attempt_02")
 
@@ -36,6 +36,27 @@ def kit_exercise(kit_dir: Path) -> Exercise:
     return load_exercise(kit_dir / "exercise.json")
 
 
+def projected_package(
+    kit_dir: Path, name: str
+) -> tuple[Projection, MetricsStream, GriddedPass]:
+    """Load one package of the kit, project it and reduce it onto the grid.
+
+    Args:
+        kit_dir: The kit directory.
+        name: Package directory name.
+
+    Returns:
+        The projection, the stream and the gridded pass.
+    """
+    seam = Seam.from_polyline(kit_exercise(kit_dir).seam_polyline_mm)
+    package = load_package(kit_dir / name)
+    calibration = Calibration.from_meta(package.meta)
+    x_mm, y_mm = calibration.to_mm(package.stream.x_px, package.stream.y_px)
+    projection = project_to_seam(x_mm, y_mm, seam)
+    gridded = grid_pass(projection, package.stream, SeamGrid.over(seam))
+    return projection, package.stream, gridded
+
+
 def gridded_package(kit_dir: Path, name: str) -> GriddedPass:
     """Load one package of the kit, project it and reduce it onto the grid.
 
@@ -46,11 +67,7 @@ def gridded_package(kit_dir: Path, name: str) -> GriddedPass:
     Returns:
         The gridded pass.
     """
-    seam = Seam.from_polyline(kit_exercise(kit_dir).seam_polyline_mm)
-    package = load_package(kit_dir / name)
-    calibration = Calibration.from_meta(package.meta)
-    x_mm, y_mm = calibration.to_mm(package.stream.x_px, package.stream.y_px)
-    return grid_pass(project_to_seam(x_mm, y_mm, seam), package.stream, SeamGrid.over(seam))
+    return projected_package(kit_dir, name)[2]
 
 
 @pytest.mark.parametrize(
@@ -224,3 +241,94 @@ def test_the_weights_of_the_kit_sum_to_one_so_the_normalisation_is_a_no_op(
             )
         )
         assert score.total == pytest.approx(plain_sum, abs=1e-12)
+
+
+# --- per-sample violations on the kit -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "samples", "trajectory", "angle", "distance", "speed"),
+    [
+        ("ghost_01", 5638, 0, 0, 0, 396),
+        ("attempt_01", 7655, 99, 560, 273, 2446),
+        ("attempt_02", 5457, 0, 75, 0, 1115),
+    ],
+)
+def test_each_package_flags_the_measured_number_of_out_of_tolerance_samples(
+    kit_dir: Path,
+    name: str,
+    samples: int,
+    trajectory: int,
+    angle: int,
+    distance: int,
+    speed: int,
+) -> None:
+    # The instructor's own pass is out of the speed band on 396 samples and nowhere else: the
+    # reference is a recording of a person, not of the tolerance corridor.
+    projection, stream, gridded = projected_package(kit_dir, name)
+
+    violations = per_sample_violations(projection, stream, gridded, kit_exercise(kit_dir))
+
+    assert len(stream) == samples
+    counts = {key: int(flags.sum()) for key, flags in violations.items()}
+    assert counts == {
+        "trajectory": trajectory,
+        "angle": angle,
+        "distance": distance,
+        "speed": speed,
+    }
+    for flags in violations.values():
+        assert flags.shape == (samples,)
+
+
+@pytest.mark.parametrize("name", PACKAGES)
+def test_no_unmeasured_sample_is_ever_flagged(kit_dir: Path, name: str) -> None:
+    # The rule that separates "the welder was wrong" from "nobody knows": every flagged sample
+    # must carry a finite value of the quantity it was flagged on.
+    projection, stream, gridded = projected_package(kit_dir, name)
+    measured = {
+        "trajectory": projection.d_mm,
+        "angle": stream.angle_deg,
+        "distance": stream.dist_mm,
+    }
+
+    violations = per_sample_violations(projection, stream, gridded, kit_exercise(kit_dir))
+
+    for key, values in measured.items():
+        assert np.isfinite(values[violations[key]]).all(), key
+
+
+def test_the_one_sample_without_a_speed_in_attempt_02_is_not_flagged(kit_dir: Path) -> None:
+    # Cell 40 was crossed during the 490 ms hole in the stream and has no speed. Exactly one
+    # sample points at it — a noise excursion from before the hole — and it must come back
+    # unflagged rather than be judged against a duration nobody measured.
+    projection, stream, gridded = projected_package(kit_dir, "attempt_02")
+    cell = 40
+
+    violations = per_sample_violations(projection, stream, gridded, kit_exercise(kit_dir))
+
+    in_the_crossed_cell = gridded.grid.cell_of(projection.s_mm) == cell
+    assert gridded.traversed_unsampled[cell]
+    assert np.isnan(gridded.speed_mm_s[cell])
+    assert in_the_crossed_cell.sum() == 1
+    assert not violations["speed"][in_the_crossed_cell].any()
+
+
+@pytest.mark.parametrize("name", PACKAGES)
+def test_widening_every_band_past_the_data_leaves_no_violation(kit_dir: Path, name: str) -> None:
+    # The same acceptance criterion as the scores above, one level down: the flags come out of
+    # the config too, so a config nothing can fail produces nothing to draw.
+    projection, stream, gridded = projected_package(kit_dir, name)
+    permissive = kit_exercise(kit_dir).model_copy(
+        update={
+            "corridor_halfwidth_mm": 1000.0,
+            "angle_range_deg": (0.0, 360.0),
+            "dist_range_mm": (0.0, 1000.0),
+            "speed_range_mm_s": (0.0, 1000.0),
+        }
+    )
+
+    violations = per_sample_violations(projection, stream, gridded, permissive)
+
+    for key in PARAMETER_NAMES:
+        assert not violations[key].any(), key
