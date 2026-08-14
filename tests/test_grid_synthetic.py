@@ -421,6 +421,7 @@ def test_gridded_arrays_carry_the_documented_dtypes() -> None:
     for field in ("d_mm", "angle_deg", "dist_mm", "speed_mm_s", "dwell_ms"):
         assert getattr(gridded, field).dtype == np.float64
     assert gridded.sample_count.dtype == np.int64
+    assert gridded.traversed_unsampled.dtype == np.bool_
     assert len(gridded) == len(grid) == 10
 
 
@@ -437,6 +438,7 @@ def test_a_gridded_pass_whose_arrays_do_not_match_the_grid_is_rejected() -> None
             speed_mm_s=np.zeros(3),
             sample_count=np.zeros(len(grid), dtype=np.int64),
             dwell_ms=values,
+            traversed_unsampled=np.zeros(len(grid), dtype=np.bool_),
         )
 
 
@@ -447,6 +449,86 @@ def test_asking_about_a_field_that_does_not_exist_is_rejected(method: str) -> No
 
     with pytest.raises(ValueError, match="unknown field"):
         getattr(gridded, method)("no_such_field")
+
+
+# --- cells crossed while the stream was down ---------------------------------------------
+
+
+def test_a_cell_crossed_between_two_samples_is_flagged_and_loses_its_speed() -> None:
+    # The shape of the kit's attempt_02: a noise excursion touches the cell once, the pass
+    # falls back, and the real crossing happens while the stream is saying nothing. The one
+    # sample left in the cell is 10 ms long, so dividing the width by it invents 100 mm/s.
+    seam = Seam.from_polyline(STRAIGHT_10)
+    grid = SeamGrid.over(seam)
+    positions = np.concatenate([ramp(0.0, 5.4), [6.5, 5.4], ramp(7.5, 10.0)])
+    projection, stream = make_pass(positions, seam=seam)
+
+    gridded = grid_pass(projection, stream, grid)
+
+    assert np.flatnonzero(gridded.traversed_unsampled).tolist() == [6]
+    assert np.isnan(gridded.speed_mm_s[6])
+    assert not gridded.covered("speed_mm_s")[6]
+    # Only the dwell was fiction. The sample that did land there was measured, and so were
+    # the neighbours the electrode crossed with the stream up.
+    assert int(gridded.sample_count[6]) == 1
+    assert float(gridded.dwell_ms[6]) == pytest.approx(SAMPLE_STEP_MS)
+    assert gridded.d_mm[6] == pytest.approx(0.0)
+    assert gridded.covered("d_mm")[6]
+    assert np.isfinite(gridded.speed_mm_s[[5, 7]]).all()
+    assert np.isfinite(gridded.d_mm[[5, 7]]).all()
+
+
+def test_every_cell_between_two_non_adjacent_samples_is_flagged() -> None:
+    seam = Seam.from_polyline(STRAIGHT_10)
+    grid = SeamGrid.over(seam)
+    projection, stream = make_pass(
+        np.concatenate([ramp(0.0, 5.5), ramp(9.5, 10.0)]), seam=seam
+    )
+
+    gridded = grid_pass(projection, stream, grid)
+
+    assert np.flatnonzero(gridded.traversed_unsampled).tolist() == [6, 7, 8]
+    assert np.isnan(gridded.speed_mm_s[[6, 7, 8]]).all()
+    assert not gridded.covered("d_mm")[[6, 7, 8]].any()
+
+
+def test_jitter_across_a_cell_boundary_flags_nothing() -> None:
+    # Consecutive cell indices differ by 0 or 1 however much the coordinate rocks about
+    # inside a cell, which is why the detector needs no threshold at all.
+    seam = Seam.from_polyline(STRAIGHT_10)
+    grid = SeamGrid.over(seam)
+    base = ramp(0.0, 10.0)
+    jitter = np.where(np.arange(base.shape[0]) % 2 == 0, 0.02, -0.02)
+    projection, stream = make_pass(base + jitter, seam=seam)
+
+    gridded = grid_pass(projection, stream, grid)
+
+    cells = grid.cell_of(projection.s_mm)
+    assert int(np.abs(np.diff(cells)).max()) == 1
+    assert not gridded.traversed_unsampled.any()
+    assert np.isfinite(gridded.speed_mm_s).all()
+
+
+def test_a_pass_that_never_leaves_one_cell_flags_nothing() -> None:
+    seam = Seam.from_polyline(STRAIGHT_10)
+    grid = SeamGrid.over(seam)
+    projection, stream = make_pass(np.full(20, 3.5), seam=seam)
+
+    gridded = grid_pass(projection, stream, grid)
+
+    assert not gridded.traversed_unsampled.any()
+    assert int(gridded.sample_count[3]) == 20
+
+
+def test_a_pass_with_no_position_at_all_flags_nothing() -> None:
+    seam = Seam.from_polyline(STRAIGHT_10)
+    grid = SeamGrid.over(seam)
+    projection, stream = make_pass(np.full(20, np.nan), seam=seam)
+
+    gridded = grid_pass(projection, stream, grid)
+
+    assert gridded.traversed_unsampled.shape == (10,)
+    assert not gridded.traversed_unsampled.any()
 
 
 # --- comparison against the ghost -------------------------------------------------------

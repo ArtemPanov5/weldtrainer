@@ -169,9 +169,13 @@ class GriddedPass:
         d_mm: ``(K,)`` median lateral deviation from the seam axis.
         angle_deg: ``(K,)`` median electrode angle.
         dist_mm: ``(K,)`` median distance to the workpiece.
-        speed_mm_s: ``(K,)`` cell width divided by the time spent in the cell.
+        speed_mm_s: ``(K,)`` cell width divided by the time spent in the cell; ``NaN`` where
+            the cell was crossed while the stream was down, see :func:`grid_pass`.
         sample_count: ``(K,)`` ``int64`` number of samples that landed in the cell.
         dwell_ms: ``(K,)`` total time spent in the cell, in milliseconds.
+        traversed_unsampled: ``(K,)`` ``bool``, ``True`` in a cell the electrode crossed
+            without the stream ever measuring it — the time spent there is unknown, so the
+            cell has no speed.
     """
 
     grid: SeamGrid
@@ -181,6 +185,7 @@ class GriddedPass:
     speed_mm_s: np.ndarray
     sample_count: np.ndarray
     dwell_ms: np.ndarray
+    traversed_unsampled: np.ndarray
 
     def __len__(self) -> int:
         """Return the number of cells."""
@@ -200,6 +205,7 @@ class GriddedPass:
             ("speed_mm_s", np.dtype(np.float64)),
             ("sample_count", np.dtype(np.int64)),
             ("dwell_ms", np.dtype(np.float64)),
+            ("traversed_unsampled", np.dtype(np.bool_)),
         )
         cells = len(self.grid)
         for name, dtype in expected:
@@ -361,6 +367,25 @@ def grid_pass(
     ``dwell_ms`` and ``sample_count`` — though their share of time still exists in the
     recording, so the dwell of a stream with holes sums to less than its duration.
 
+    **A cell crossed while the stream was down has no speed.** Dwell time only measures a
+    traversal it covers end to end, so a cell the electrode passed through during a gap in
+    the stream is reported with ``NaN`` speed and flagged in ``traversed_unsampled``. Such a
+    cell announces itself without a threshold: two consecutive samples that land in
+    non-adjacent cells prove that every cell strictly between them was crossed and never
+    measured. In ``attempt_02`` the stream stops for 490 ms between ``s = 39.65`` and
+    ``s = 41.75``, so cell 40 is crossed inside the hole; the one sample that did fall in it
+    is a noise excursion from *before* the hole, and its 10 ms turned the width of the cell
+    into 100.00 mm/s against an exercise that allows 4.0. Detection compares cell indices
+    only, so ordinary jitter between neighbouring cells (a difference of 0 or 1) never trips
+    it.
+
+    The other per-cell values of a flagged cell are left alone: its ``d_mm``, ``angle_deg``
+    and ``dist_mm`` are medians of samples that really were measured there. It is the
+    *duration* that is unknown, because duration needs the cell covered in time and not
+    merely visited. Since :meth:`GriddedPass.covered` asks whether a value is finite, a
+    flagged cell drops out of the speed coverage on its own — a stretch with no data is
+    neither penalised nor credited, it leaves the denominator.
+
     Args:
         projection: The pass projected onto the seam, from
             :func:`~weldtrainer.domain.geometry.project_to_seam`.
@@ -369,7 +394,8 @@ def grid_pass(
 
     Returns:
         The per-cell values; ``NaN`` and a zero count in cells the pass never reached, and
-        ``NaN`` speed in a cell whose samples all share one timestamp.
+        ``NaN`` speed in a cell whose samples all share one timestamp or that was crossed
+        while the stream was down.
 
     Raises:
         ValueError: If the projection and the stream have different lengths.
@@ -399,9 +425,11 @@ def grid_pass(
             speed_mm_s=speed_mm_s,
             sample_count=sample_count,
             dwell_ms=dwell_ms,
+            traversed_unsampled=np.zeros(cells, dtype=np.bool_),
         )
 
     target = cell_of_sample[placed]
+    traversed_unsampled = _cells_skipped_between_samples(target, cells)
     # np.add.at rather than dwell_ms[target] += ...: a cell visited by several samples appears
     # in target more than once, and buffered assignment would keep only the last of them.
     np.add.at(dwell_ms, target, _sample_durations_ms(stream.t_ms)[placed])
@@ -425,6 +453,10 @@ def grid_pass(
     # division to produce inf would report an infinitely fast pass instead of an unknown one.
     moving = dwell_ms > 0.0
     speed_mm_s[moving] = grid.width_mm[moving] / (dwell_ms[moving] / _MS_PER_S)
+    # After the division, not instead of it: the dwell of a cell crossed inside a hole is a
+    # real measurement of the samples that happened to fall in it, it is simply not the time
+    # the crossing took.
+    speed_mm_s[traversed_unsampled] = np.nan
 
     return GriddedPass(
         grid=grid,
@@ -434,6 +466,7 @@ def grid_pass(
         speed_mm_s=speed_mm_s,
         sample_count=sample_count,
         dwell_ms=dwell_ms,
+        traversed_unsampled=traversed_unsampled,
     )
 
 
@@ -500,6 +533,38 @@ def _sample_durations_ms(t_ms: np.ndarray) -> np.ndarray:
     if count > 2:
         durations[1:-1] = (times[2:] - times[:-2]) / 2.0
     return durations
+
+
+def _cells_skipped_between_samples(cells_of_samples: np.ndarray, cell_count: int) -> np.ndarray:
+    """Find the cells the electrode crossed without a single sample landing in them.
+
+    Two consecutive samples that fall in non-adjacent cells bracket a stretch the electrode
+    must have travelled through — in either direction — while the stream said nothing. Only
+    the cells strictly between them are flagged: the two end cells were sampled.
+
+    No threshold is involved, and none is needed. The comparison is between cell indices, so
+    coordinate noise that rocks the electrode across one boundary gives a difference of 0 or
+    1 and is ignored, while the 490 ms hole of ``attempt_02`` jumps from cell 39 to cell 41
+    and flags cell 40.
+
+    Args:
+        cells_of_samples: Cell index of each *placed* sample, in stream order. Samples with
+            no cell must already have been removed, so that the pairs compared are the
+            consecutive pairs of what is left.
+        cell_count: Number of cells in the grid.
+
+    Returns:
+        ``(K,)`` boolean mask over the grid.
+    """
+    flags = np.zeros(cell_count, dtype=np.bool_)
+    if cells_of_samples.shape[0] < 2:
+        return flags
+
+    lower = np.minimum(cells_of_samples[:-1], cells_of_samples[1:])
+    upper = np.maximum(cells_of_samples[:-1], cells_of_samples[1:])
+    for jump in np.flatnonzero(upper - lower > 1):
+        flags[lower[jump] + 1 : upper[jump]] = True
+    return flags
 
 
 def _median_of_known(values: np.ndarray) -> float:

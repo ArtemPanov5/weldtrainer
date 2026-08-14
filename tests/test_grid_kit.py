@@ -104,6 +104,49 @@ def test_each_package_covers_the_measured_share_of_the_seam(
     assert int(np.sum(positioned & ~gridded.covered("dist_mm"))) == without_angle
 
 
+@pytest.mark.parametrize(
+    ("name", "flagged_cells", "speed_coverage_percent"),
+    [
+        ("ghost_01", [], 99.9327),
+        ("attempt_01", [], 100.0000),
+        ("attempt_02", [40], 99.4795),
+    ],
+)
+def test_only_the_cell_crossed_inside_the_dropout_is_flagged(
+    kit_dir: Path, name: str, flagged_cells: list[int], speed_coverage_percent: float
+) -> None:
+    # attempt_01 retreats 12.6 mm and comes back, but does it smoothly and without skipping a
+    # cell, so a backtrack is not a dropout; ghost_01 has no holes at all.
+    gridded = gridded_package(kit_dir, name)
+
+    assert np.flatnonzero(gridded.traversed_unsampled).tolist() == flagged_cells
+    assert gridded.coverage("speed_mm_s") * 100.0 == pytest.approx(
+        speed_coverage_percent, abs=1e-4
+    )
+
+
+def test_the_cell_attempt_02_crossed_during_the_stream_gap_keeps_everything_but_its_speed(
+    kit_dir: Path,
+) -> None:
+    # The stream stops for 490 ms between s = 39.65 (cell 39) and s = 41.75 (cell 41). The
+    # single sample sitting in cell 40 is a noise excursion from before the gap; its 10 ms
+    # would have reported a 100 mm/s crossing of a cell whose exercise allows 4.0 mm/s.
+    gridded = gridded_package(kit_dir, "attempt_02")
+    cell = 40
+
+    assert gridded.traversed_unsampled[cell]
+    assert np.isnan(gridded.speed_mm_s[cell])
+    assert int(gridded.sample_count[cell]) == 1
+    assert float(gridded.dwell_ms[cell]) == pytest.approx(10.0)
+    fabricated = gridded.grid.width_mm[cell] / (gridded.dwell_ms[cell] / 1000.0)
+    assert float(fabricated) == pytest.approx(100.0, abs=1e-6)
+    # The measurement that cell really has survives; only the duration was fiction.
+    assert gridded.covered("d_mm")[cell]
+    assert gridded.covered("angle_deg")[cell]
+    assert gridded.covered("dist_mm")[cell]
+    assert not gridded.covered("speed_mm_s")[cell]
+
+
 def test_the_ghost_stops_short_of_the_tail_cell(kit_dir: Path) -> None:
     # The instructor's pass ends at s = 191.92, so the last 0.129 mm of the seam is the one
     # cell of the kit that the reference never reaches.
