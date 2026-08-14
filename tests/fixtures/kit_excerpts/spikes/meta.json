@@ -1,0 +1,25 @@
+{
+  "package_type": "attempt",
+  "attempt_id": "a-2026-0032",
+  "student_name": "Хусаинов Р.",
+  "exercise_id": "ex-line-01",
+  "recorded_at": "2026-07-01T11:40:03+03:00",
+  "video_file": "video.mp4",
+  "video_start_ts_ms": 1782895203520,
+  "video_resolution": [
+    1280,
+    720
+  ],
+  "video_fps": 30,
+  "px_per_mm": 2.6,
+  "origin_px": [
+    289,
+    227
+  ],
+  "source_params": {
+    "current_A": 95,
+    "voltage_V": 23.4,
+    "electrode_mm": 3.0
+  },
+  "firmware_rev": "0.9.3-beta"
+}

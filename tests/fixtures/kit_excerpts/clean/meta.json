@@ -1,0 +1,24 @@
+{
+  "package_type": "ghost",
+  "attempt_id": "g-2026-0007",
+  "student_name": "Сергеев П. (инструктор)",
+  "exercise_id": "ex-line-01",
+  "recorded_at": "2026-06-29T10:15:20+03:00",
+  "video_file": "video.mp4",
+  "video_start_ts_ms": 1782717320510,
+  "video_resolution": [
+    1920,
+    1080
+  ],
+  "video_fps": 30,
+  "px_per_mm": 4.0,
+  "origin_px": [
+    420,
+    336
+  ],
+  "source_params": {
+    "current_A": 92,
+    "voltage_V": 23.1,
+    "electrode_mm": 3.0
+  }
+}

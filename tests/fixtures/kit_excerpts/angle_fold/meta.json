@@ -1,0 +1,24 @@
+{
+  "package_type": "attempt",
+  "attempt_id": "a-2026-0031",
+  "student_name": "Иванов Д.",
+  "exercise_id": "ex-line-01",
+  "recorded_at": "2026-06-30T14:02:09+03:00",
+  "video_file": "video.mp4",
+  "video_start_ts_ms": 1782817329150,
+  "video_resolution": [
+    1920,
+    1080
+  ],
+  "video_fps": 30,
+  "px_per_mm": 4.0,
+  "origin_px": [
+    420,
+    336
+  ],
+  "source_params": {
+    "current_A": 88,
+    "voltage_V": 22.6,
+    "electrode_mm": 3.0
+  }
+}
