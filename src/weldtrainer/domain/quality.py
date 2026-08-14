@@ -37,6 +37,7 @@ class IssueCode(StrEnum):
     UNKNOWN_FIELD_IN_META = "unknown_field_in_meta"
     MISSING_FIELD_IN_RECORD = "missing_field_in_record"
     BAD_TYPE = "bad_type"
+    UNEXPECTED_PACKAGE_TYPE = "unexpected_package_type"
     NULL_IN_REQUIRED_FIELD = "null_in_required_field"
     NULL_IN_OPTIONAL_FIELD = "null_in_optional_field"
     # time

@@ -345,7 +345,7 @@ def _report_meta_findings(meta: PackageMeta, report: QualityReport) -> None:
     if meta.package_type not in _KNOWN_PACKAGE_TYPES:
         report.add(
             Issue(
-                code=IssueCode.BAD_TYPE,
+                code=IssueCode.UNEXPECTED_PACKAGE_TYPE,
                 severity=Severity.WARNING,
                 count=1,
                 detail=(

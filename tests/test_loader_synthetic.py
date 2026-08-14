@@ -298,7 +298,10 @@ def test_unknown_package_type_is_a_warning_not_a_failure(make_package: PackageBu
         make_package([record(0)], meta_overrides={"package_type": "calibration"})
     )
 
-    assert IssueCode.BAD_TYPE in codes(package.report)
+    issue = one_issue(package.report, IssueCode.UNEXPECTED_PACKAGE_TYPE)
+    assert issue.severity is Severity.WARNING
+    assert "calibration" in issue.detail
+    assert IssueCode.BAD_TYPE not in codes(package.report)
     assert not package.report.has_errors
 
 
