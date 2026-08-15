@@ -7,9 +7,12 @@ This is the only module in the project allowed to print: everything below it rep
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
+from weldtrainer.domain.geometry import Calibration, Seam, project_to_seam
+from weldtrainer.domain.grid import GriddedPass, SeamGrid, compare_to_ghost, grid_pass
 from weldtrainer.domain.loader import (
     DEFAULT_GAP_MULTIPLIER,
     DEFAULT_MAX_INTERPOLATED_SAMPLES,
@@ -18,6 +21,8 @@ from weldtrainer.domain.loader import (
     load_exercise,
     load_package,
 )
+from weldtrainer.domain.models import Exercise, LoadedPackage
+from weldtrainer.domain.scoring import AttemptScore, score_pass
 
 EXIT_OK = 0
 EXIT_ISSUES_FOUND = 1
@@ -90,6 +95,38 @@ def _build_parser() -> argparse.ArgumentParser:
             "through table millimetres and drawn over the attempt's own frame"
         ),
     )
+
+    report = subparsers.add_parser(
+        "report",
+        help="write the one-page report of a pass",
+    )
+    report.add_argument("package", type=Path, help="package directory (attempt or ghost)")
+    report.add_argument(
+        "--exercise",
+        type=Path,
+        required=True,
+        help="exercise.json; required, because without it there is nothing to score against",
+    )
+    report.add_argument(
+        "--ghost",
+        type=Path,
+        default=None,
+        help="reference package; its curves are drawn next to the attempt's own",
+    )
+    report.add_argument(
+        "--deltas",
+        action="store_true",
+        help=(
+            "plot the differences from the ghost (assignment §3.1d) instead of the measured "
+            "values; ignored without --ghost"
+        ),
+    )
+    report.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="file to write; the suffix picks the format (.pdf or .png)",
+    )
     return parser
 
 
@@ -141,7 +178,67 @@ def _inspect(args: argparse.Namespace) -> int:
             f"speed {_span(exercise.speed_range_mm_s)} mm/s"
         )
 
+        try:
+            score = score_pass(_grid(package, exercise), exercise)
+        except ValueError as error:
+            print(f"Cannot score the pass: {error}", file=sys.stderr)
+            return EXIT_LOAD_FAILED
+        print()
+        _print_score(score, exercise)
+
     return EXIT_ISSUES_FOUND if package.report.has_errors else EXIT_OK
+
+
+def _grid(package: LoadedPackage, exercise: Exercise) -> GriddedPass:
+    """Project a loaded pass onto the exercise's seam and reduce it onto the 1 mm grid.
+
+    Args:
+        package: The loaded package.
+        exercise: The parsed ``exercise.json``.
+
+    Returns:
+        The pass on the grid, ready to be scored or plotted.
+    """
+    seam = Seam.from_polyline(exercise.seam_polyline_mm)
+    x_mm, y_mm = Calibration.from_meta(package.meta).to_mm(
+        package.stream.x_px, package.stream.y_px
+    )
+    projection = project_to_seam(x_mm, y_mm, seam)
+    return grid_pass(projection, package.stream, SeamGrid.over(seam))
+
+
+def _print_score(score: AttemptScore, exercise: Exercise) -> None:
+    """Print the per-parameter breakdown and the integral score (assignment §3.1e).
+
+    Every number shown is derived from ``exercise.json``, which is what makes this block the
+    one-command demonstration of the acceptance criterion in §6: edit the file, run the
+    command again, watch the numbers move.
+
+    Args:
+        score: The scores of the pass.
+        exercise: The parsed ``exercise.json``, read for the name of the rule.
+    """
+    print(f"Score ({exercise.score_rule})")
+    for parameter in score.parameters:
+        print(
+            f"  {parameter.name:<12} {_score_number(parameter.score)}   "
+            f"weight {parameter.weight:.2f}   "
+            f"coverage {parameter.coverage * 100:6.2f}%"
+        )
+    print("  ---")
+    print(f"  {'total':<12} {_score_number(score.total)}")
+
+
+def _score_number(value: float) -> str:
+    """Format one score for the console.
+
+    Args:
+        value: The score, possibly ``NaN`` when the parameter had no data at all.
+
+    Returns:
+        The score to six decimals, or a dash of the same width when it is unknown.
+    """
+    return f"{value:.6f}" if math.isfinite(value) else f"{'-':<8}"
 
 
 def _play(args: argparse.Namespace) -> int:
@@ -225,6 +322,89 @@ def _play(args: argparse.Namespace) -> int:
     return run_player(package, exercise, ghost=ghost)
 
 
+def _report(args: argparse.Namespace) -> int:
+    """Run the ``report`` subcommand.
+
+    matplotlib is imported here rather than at module level so that ``inspect`` and ``play``
+    keep working — and keep starting quickly — on a machine that does not have it.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        The process exit code.
+    """
+    try:
+        package = load_package(args.package)
+    except PackageLoadError as error:
+        print(f"Cannot load package: {error}", file=sys.stderr)
+        return EXIT_LOAD_FAILED
+
+    try:
+        exercise = load_exercise(args.exercise)
+    except ExerciseLoadError as error:
+        print(f"Cannot load exercise: {error}", file=sys.stderr)
+        return EXIT_LOAD_FAILED
+
+    ghost = None
+    if args.ghost is not None:
+        try:
+            ghost = load_package(args.ghost)
+        except PackageLoadError as error:
+            print(f"Cannot load ghost package: {error}", file=sys.stderr)
+            return EXIT_LOAD_FAILED
+        # The same warning the player prints, for the same reason: the arithmetic still works,
+        # but a reference recorded for another exercise says nothing about this pass.
+        if ghost.meta.exercise_id != package.meta.exercise_id:
+            print(
+                f"Warning: the ghost was recorded for exercise {ghost.meta.exercise_id!r} "
+                f"and this pass for {package.meta.exercise_id!r}; comparing them is "
+                f"meaningless.",
+                file=sys.stderr,
+            )
+
+    try:
+        from weldtrainer.domain.report import render_report, worst_segments
+    except ImportError as error:
+        print(
+            f"The report needs matplotlib, which is not importable: {error}. "
+            f"Install the project's dependencies (pip install -e .) and try again.",
+            file=sys.stderr,
+        )
+        return EXIT_LOAD_FAILED
+
+    gridded = _grid(package, exercise)
+    comparison = None if ghost is None else compare_to_ghost(gridded, _grid(ghost, exercise))
+    if args.deltas and comparison is None:
+        print(
+            "Warning: --deltas needs a reference to take differences from; without --ghost "
+            "the report shows the measured values instead.",
+            file=sys.stderr,
+        )
+
+    try:
+        score = score_pass(gridded, exercise)
+        segments = worst_segments(gridded, exercise)
+        render_report(
+            args.out,
+            package=package,
+            exercise=exercise,
+            gridded=gridded,
+            score=score,
+            comparison=comparison,
+            deltas=args.deltas,
+        )
+    except (OSError, ValueError) as error:
+        print(f"Cannot write the report: {error}", file=sys.stderr)
+        return EXIT_LOAD_FAILED
+
+    print(
+        f"{args.out}: total {_score_number(score.total)}, "
+        f"{len(segments)} worst segment(s)"
+    )
+    return EXIT_OK
+
+
 def _span(bounds: tuple[float, float]) -> str:
     """Format a tolerance range for the summary line.
 
@@ -246,12 +426,15 @@ def main(argv: list[str] | None = None) -> int:
 
     Returns:
         For ``inspect``: ``0`` when the package loaded without errors, ``1`` when the report
-        contains errors, ``2`` when the package or the exercise could not be loaded at all.
+        contains errors, ``2`` when the package or the exercise could not be loaded at all or
+        the pass could not be scored.
         For ``play``: the exit code of the Qt application, or ``2`` when the package, the
         exercise, the ghost package, the video file or PySide6 itself is missing.
+        For ``report``: ``0`` when the page was written, ``2`` when the package, the exercise
+        or the reference could not be loaded, or when the page could not be produced.
     """
     args = _build_parser().parse_args(argv)
-    handlers = {"inspect": _inspect, "play": _play}
+    handlers = {"inspect": _inspect, "play": _play, "report": _report}
     return handlers[args.command](args)
 
 
