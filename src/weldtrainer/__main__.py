@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -283,6 +284,15 @@ def _play(args: argparse.Namespace) -> int:
         except PackageLoadError as error:
             print(f"Cannot load ghost package: {error}", file=sys.stderr)
             return EXIT_LOAD_FAILED
+
+    # FFmpeg dumps the whole container description — format, duration, codec, resolution — at
+    # its INFO level every time it opens a file, and Qt announces its multimedia backend on top
+    # of that: a dozen lines that read like a failure and are not. Only the informational level
+    # is silenced, so a video that genuinely fails to open still says so, both on stderr and in
+    # the window's status bar. ``setdefault`` rather than an assignment: an operator who set the
+    # variable themselves is asking for those diagnostics and gets to keep them. It has to
+    # happen before Qt is imported, because the rules are read when its logging first runs.
+    os.environ.setdefault("QT_LOGGING_RULES", "qt.multimedia.*.info=false")
 
     try:
         from weldtrainer.ui.player import run_player
